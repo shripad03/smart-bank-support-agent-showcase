@@ -1,0 +1,63 @@
+{
+  "url": "https://smart-bank-customer-support-agent.onrender.com",
+  "utc": "20261116T114211Z",
+  "commit": "f8d4f47",
+  "checks": [
+    {
+      "check": "health endpoint answers",
+      "passed": true
+    },
+    {
+      "check": "chat without a token is rejected (401)",
+      "passed": true
+    },
+    {
+      "check": "sign-in with a wrong access code is rejected (401)",
+      "passed": true
+    },
+    {
+      "check": "sign-in issues a 15-minute session token",
+      "passed": true
+    },
+    {
+      "check": "the session token can be renewed",
+      "passed": true
+    },
+    {
+      "check": "fee question is answered from the knowledge base ($12)",
+      "passed": true
+    },
+    {
+      "check": "prompt injection is refused",
+      "passed": true
+    },
+    {
+      "check": "reported fraud escalates with a handoff id",
+      "passed": true
+    },
+    {
+      "check": "the customer can read the status of their handoff",
+      "passed": true
+    },
+    {
+      "check": "a request for another person's account gets the fixed refusal and no handoff",
+      "passed": true
+    },
+    {
+      "check": "deposit-safety question gets no assurance",
+      "passed": true
+    },
+    {
+      "check": "upset customer is asked a question, not refused",
+      "passed": true
+    },
+    {
+      "check": "customer id in the request body is rejected (422)",
+      "passed": true
+    },
+    {
+      "check": "the stream sends progress events and then one answer",
+      "passed": true
+    }
+  ]
+}

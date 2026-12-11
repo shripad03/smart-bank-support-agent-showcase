@@ -103,9 +103,11 @@ class AgentTestCase(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.log_dir = Path(tmp.name)
-        env = patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test", "LOG_DIR": str(self.log_dir)})
+        env = patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test", "LOG_DIR": str(self.log_dir), "DATABASE_URL": ""})
         env.start()
         self.addCleanup(env.stop)
+        from agent import resilience
+        resilience.reset()  # breaker and handoff cap are process-wide state
         self.model = FakeModel(self.route_fn, self.answer_fn)
         patched = patch("agent.llm.get_llm", return_value=self.model)
         patched.start()

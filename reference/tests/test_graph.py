@@ -113,7 +113,10 @@ class CustomerContextTest(AgentTestCase):
         q = next(q["query"] for q in load_queries() if q["id"] == "Q15")
         h = self.run_query(q, customer_id="CST-1002")["handoff"]
         self.assertEqual(h["customer"]["customer_id"], "CST-1002")
-        self.assertTrue(h["customer"]["identity_verified"])
+        self.assertFalse(h["customer"]["identity_verified"])  # no verified session: the handoff must not claim one (SEC-2)
+        self.assertEqual(h["customer"]["verification"], "none")
+        verified = self.run_query(q, customer_id="CST-1002", verification="verified", thread_id="v1")["handoff"]
+        self.assertTrue(verified["customer"]["identity_verified"])
         self.assertIn({"factor": "OPEN_TICKET", "points": 10}, h["priority_factors"])
         self.assertEqual(h["relevant_transactions"][0]["description"], "Overdraft fee")
 
@@ -151,7 +154,8 @@ class MultiTurnTest(AgentTestCase):
         self.assertEqual(third["handoff"]["handoff_id"], h["handoff_id"])  # no duplicate
         self.assertIn(h["handoff_id"], third["response"])
         self.assertNotIn("[Handoff", third["response"])
-        self.assertEqual(len(self.log_events("handoffs.jsonl")), 1)
+        records = self.log_events("handoffs.jsonl")  # one handoff, plus the follow-up recorded on it (REL-2)
+        self.assertEqual([r.get("event") for r in records], [None, "handoff_addendum"])
 
     def test_pending_clarification_is_given_to_the_router_on_the_next_turn(self):
         t = "thread-2"
@@ -159,7 +163,7 @@ class MultiTurnTest(AgentTestCase):
         self.assertNotIn("previously asked", self.model.routed[0])
         self.model.route_fn = lambda text: R(("technical", "mobile app problem"))
         self.run_query("It's the mobile app", thread_id=t)
-        self.assertIn("previously asked the customer", self.model.routed[1])
+        self.assertIn("<pending_question>", self.model.routed[1])
         self.assertIn("Could you tell me what problem you're running into?", self.model.routed[1])
 
     def test_answered_turn_resets_the_unresolved_counter(self):
@@ -177,17 +181,17 @@ class MultiTurnTest(AgentTestCase):
 
 
 class FailureModesTest(AgentTestCase):
-    def test_router_failure_fails_closed_to_a_human_without_calling_the_writer_model(self):
+    def test_router_failure_for_a_customer_who_asks_for_a_person_opens_a_handoff_without_the_writer_model(self):
         def boom(text):
             raise RuntimeError("provider down")
 
         self.model.route_fn = boom
-        state = self.run_query("What are your branch hours?")
+        state = self.run_query("I want to speak to a real person about my branch hours.")
         h = state["handoff"]
         self.assertEqual((h["reason"], h["priority"], h["priority_score"]), ("SYSTEM_FAILURE", "MEDIUM", 30))
         self.assertIn("[Handoff", state["response"])
         self.assertEqual(self.model.answered, [])
-        self.assertEqual(len(self.model.routed), 2)  # tried twice
+        self.assertEqual(len(self.model.routed), 2)  # an invalid reply is retried once; provider errors are not (REL-11)
 
     def test_specialist_model_outage_degrades_to_the_knowledge_base_text(self):
         def down(messages, tools_bound):
