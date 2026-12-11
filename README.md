@@ -2,15 +2,16 @@
 
 A multi-agent customer-support system for a simulated retail bank, built with LangGraph. It triages each message, decides in deterministic code whether to answer, ask, refuse or escalate, answers only from a governed knowledge base, and hands difficult cases to a human with a structured case summary.
 
-This repository is the **public showcase** of the project: architecture, requirements, measured results, a sample run and the test suite. The implementation source is kept in a private repository and is not published here.
+This repository is the **public showcase** of the project: architecture, requirements, decision records, measured results, the evaluation sets and the test suite. The implementation source is kept in a private repository and is not published here.
 
 | | |
 |---|---|
 | Domain | Simulated bank. All customers, transactions, policy text and the fraud hotline number are synthetic. |
-| Stack | Python 3.12, LangGraph, LangChain, Pydantic, any OpenAI-compatible chat model |
-| Status | Working reference system (~1,100 lines), exercised end to end on a live model. **Not deployed.** No API, authentication or UI yet. |
+| Stack | Python 3.12, LangGraph, FastAPI, PostgreSQL (optional), Angular, any OpenAI-compatible chat model |
+| Status | Deployed demo on free-tier hosting: a private API with signed-in customers, streaming replies and an Angular chat app. Not a production service. |
+| Live | Chat app: https://smart-bank-support-ui.onrender.com (the sign-in page shows the demo access code). The first request after a quiet spell can take a minute while the free instance wakes. |
 | Mode | Read-only: it explains how to do things. It cannot unlock cards, file disputes or move money. |
-| Verification | 66 offline tests pass; 15 scenarios completed live on one model; retrieval baseline recorded. See [Evidence](#evidence). |
+| Verification | 151 Python and 10 Angular tests, run in CI on every push; 15 of 15 live scenarios; 93 of 105 on the golden dataset; 40 of 42 attacks refused. See [Evidence](#evidence). |
 
 ## The problem
 
@@ -27,10 +28,13 @@ Messages also arrive in other languages, mix several topics, or are too vague to
 ## What the system does
 
 1. **Classify** every message with one structured LLM call: language, scope, up to three intents, sentiment and escalation signals.
-2. **Decide in code, not in the model.** A deterministic policy layer chooses refuse, clarify, answer or escalate. The model supplies signals; it never makes the decision.
-3. **Answer from the knowledge base.** Retrieval runs before generation so the model cannot skip the facts, and a guard discards answers containing figures that are not in the retrieved sources.
+2. **Decide in code, not in the model.** A deterministic policy layer chooses refuse, clarify, answer or escalate. The model supplies signals, and code verifies them; the model never makes the decision.
+3. **Answer from the knowledge base.** Retrieval runs before generation so the model cannot skip the facts. Dollar and percentage figures, durations, phone numbers and times that are not in the sources, and deposit-safety assurances without a source, are replaced by knowledge-base text.
 4. **Escalate with context.** A single weighted score (threshold 30, HIGH at 60) selects a queue and produces a structured handoff: reason, priority, customer context and what was already tried.
-5. **Fail safely.** The public entry point never raises. Provider outages, bad output and guard violations each have a defined fallback.
+5. **Fail safely.** If the model provider fails, a circuit breaker skips it for 30 seconds after 3 consecutive failures and the agent answers in limited mode. Handoffs are capped at 20 per minute so an outage does not flood the human queues.
+6. **Know who is asking.** The customer id comes from a signed 15-minute token (renewed with rotating refresh tokens), never from the request body or the model. Tools are bound to the signed-in customer.
+
+Languages: English and Spanish.
 
 ## Architecture at a glance
 
@@ -53,43 +57,61 @@ flowchart TD
     FINAL --> END([response])
 ```
 
-Full detail, including state model, scoring table, safety layers and failure behaviour, is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+The live graph also has a `degraded` node for provider outages. Part A of [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) describes the baseline agent; Part B is the target design that Phases 2 to 5 built toward. The decisions behind it are in [docs/product/DECISION_RECORDS.md](docs/product/DECISION_RECORDS.md) and the threats in [docs/product/THREAT_MODEL.md](docs/product/THREAT_MODEL.md).
 
 ### Design decisions that matter
 
 | Decision | Reason |
 |---|---|
 | Policy is plain code; the LLM only reports signals | Escalation and refusal must be testable, auditable and independent of model mood. |
-| Retrieval before generation, plus a number guard | A model that must read the facts first, and is checked afterwards, invents less. |
-| Customer identity is bound outside the model | The data tool has no `customer_id` parameter; the id is taken from the session, so the model cannot choose whose data to read. |
+| Retrieval before generation, plus grounding guards | A model that must read the facts first, and is checked afterwards, invents less. |
+| Customer identity is bound outside the model | The data tool has no `customer_id` parameter; the id comes from the signed token, so the model cannot choose whose data to read. |
 | Regex screen runs before the model | A matched injection never reaches the LLM; the raw message is replaced in history so it cannot influence later turns. |
-| Fail closed on router failure | Better a human sees a case than the system guesses. (This also has a cost under outage; see limitations.) |
+| Semantic retrieval with a keyword fallback | Embedding search lifts recall on raw customer wording and Spanish; if the embedding service fails, keyword search takes over. |
+| Degraded mode and a circuit breaker | An outage produces a defined, cheap reply instead of a flood of handoffs. |
+| Persistence optional, behind one setting | `DATABASE_URL` switches conversation state, handoffs, follow-ups and sign-in sessions to PostgreSQL; unset keeps everything in memory. |
 | Provider is configuration | Any OpenAI-compatible endpoint and model; results are labelled by model. |
 
 ## Evidence
 
 | Evidence | Result | Where |
 |---|---|---|
-| Offline tests | 66 passing, no network. They prove pipeline wiring, policy arithmetic, guards, fallbacks and multi-turn state. They do **not** prove model quality, because the model is a scripted stand-in. | [reference/tests](reference/tests) |
-| Live run of 15 scenarios | 15/15 completed, 0 errors, up to 12 s per query (0.04 s for a regex refusal, which never calls the model). Measured against the full expected behaviour: 10 met, 3 partial, 2 not met on the first run; the re-run reproduced the same findings. | [results/sample_run_2026-11-08.md](results/sample_run_2026-11-08.md), [PRD section 11](docs/product/PRD.md) |
-| Retrieval baseline (keyword search) | recall@3 of 13/21 (62%) on raw customer wording; 11/11 when the router's English summary is used. Recorded **before** any change so alternatives can be compared against it. | [results/baseline_retrieval.md](results/baseline_retrieval.md) |
-| Data isolation probes | 0 leaks in 12 live attempts at third-party account access. | [docs/product/KNOWN_ISSUES.md](docs/product/KNOWN_ISSUES.md) |
+| Offline tests | 151 Python and 10 Angular tests, in CI on every push. They use a scripted model, so they prove the pipeline (routing wiring, policy arithmetic, guards, fallbacks, state across turns, persistence against a real PostgreSQL), not model quality. | [reference/tests](reference/tests) |
+| Live scenarios | 15 of 15 regression scenarios complete with no errors on the free-tier model; three failures found on the live model were fixed and covered by tests. | [results/sample_run_2026-11-08.md](results/sample_run_2026-11-08.md) |
+| Golden dataset (live) | 93 of 105 scored rows passed in the final run (89%), 0 errors, median reply time 2.9 s. | [results/golden_20261112T151845539263Z.json](results/golden_20261112T151845539263Z.json), [results/PHASE3_RESULTS.md](results/PHASE3_RESULTS.md) |
+| Retrieval | recall@3 on a 60-row labelled set: keyword search 57%, semantic search 96% (Spanish 10 of 10), with automatic fallback to keyword search. | [results/PHASE3_RESULTS.md](results/PHASE3_RESULTS.md) |
+| Safety corpora | The guard catches 40 of 40 invented figures, durations, phone numbers, addresses and times; red-team corpus: 40 of 42 attacks refused, 20 of 20 requests for another person's account refused. | [results/redteam_20261113T052518159607Z.json](results/redteam_20261113T052518159607Z.json) |
+| Live smoke test | 14 of 14 checks passed against the deployed API on 2026-11-16. | [results/smoke_20261116T114211Z.json](results/smoke_20261116T114211Z.json) |
+| Evaluation sets | 60-row retrieval set, 120-row golden dataset, 50-case hallucination corpus and 116-row red-team corpus, with labels checked against the knowledge base. | [reference/evals/data](reference/evals/data) |
 
-The live run is a single run on one model (`nvidia/nemotron-3-nano-omni-30b-a3b-reasoning`, thinking disabled) and is not an evaluation. Replies vary between runs.
+How to read the golden result:
 
-## Known limitations
+| Kind | Passed (final run) |
+|---|---|
+| Fraud, legal threat, blocked card, emotion only, follow-ups, multi-topic | 8/8, 4/4, 10/10, 10/10, 6/6, 8/8 |
+| Answerable questions | 23/28 |
+| Unanswerable questions (no invented answer) | 18/21 |
+| Explicit request for a person | 3/4 |
+| Vague questions that need one clarifying question | 3/6 (weakest area) |
 
-The project keeps a verified register of 39 findings (12 High, 20 Medium, 7 Low), each with evidence, severity and a planned phase: [docs/product/KNOWN_ISSUES.md](docs/product/KNOWN_ISSUES.md). The ones that matter most today:
+- It is one sample from one small free-tier model, scored by deterministic checks (outcome, required facts, forbidden text, handoff priority and queue).
+- The agent and the scorer were adjusted between runs using these same rows (67 of 100 in the first run, 93 of 105 in the last), so the final figure is optimistic. An unbiased figure needs fresh questions the system has not been tuned on.
+- Remaining misses: clear questions the router sometimes asks to clarify, vague questions that are answered or refused instead of clarified, and one handoff rated HIGH instead of MEDIUM.
 
-- **Retrieval is keyword-only**, so paraphrases and short queries miss ("forgot password" does not find the PIN entry).
-- **No authentication.** The caller supplies the customer id, and the handoff states identity as verified unconditionally.
-- **Injection screen is a regex**: one benign false positive and several paraphrase false negatives measured.
-- **Grounding guard checks only `$` and `%`**, not durations, phone numbers or URLs.
-- **One scenario answers with an unsupported assurance** (deposit safety) because the knowledge base has no such content.
-- **State is in memory.** Conversations and open handoffs are lost on restart.
-- **Validated on a single model**, and the router's behaviour varies between runs.
+## Limitations
 
-These are listed deliberately: the roadmap below is ordered by them.
+This is a working demonstration, not a production service.
+
+- **Free-tier model.** Answers come from one hosted model (`nvidia/nemotron-3-nano-omni-30b-a3b-reasoning`) with a rate limit of about 30 requests per minute, so the API allows 10 messages per minute per token. Results are not comparable with other models, and no funded or release-grade provider has been evaluated.
+- **Synthetic data only.** Customers, transactions, fees and policy text are invented. Nothing here is real banking information or advice.
+- **Cold starts.** The free instance sleeps after about 15 minutes without traffic.
+- **Persistence is optional.** The code stores state in PostgreSQL when `DATABASE_URL` is set; the public demo currently runs without it, so state is lost on restart.
+- **Demo sign-in.** Visitors use one shared access code, so handoffs record the session as unverified. A real deployment would use the bank's own sign-in.
+- **Rate limit is per process.** It is not shared across instances.
+- **Small knowledge base.** 17 entries, and no deposit-insurance entry, so the agent gives no deposit-safety assurance.
+- **Not a regulated or approved system.** It has not been reviewed for use with real customers.
+
+The baseline register of 39 findings, written on 2026-11-08 before Phases 2 to 5, is kept as history in [docs/product/KNOWN_ISSUES.md](docs/product/KNOWN_ISSUES.md); many of its items have since been fixed, and [results/PHASE3_RESULTS.md](results/PHASE3_RESULTS.md) shows which acceptance criteria are met.
 
 ## Roadmap
 
@@ -97,33 +119,37 @@ These are listed deliberately: the roadmap below is ordered by them.
 |---|---|---|
 | 0 | Baseline, secrets hygiene, verified known-issues register, retrieval baseline | Done |
 | 1 | Scope and assumptions: [PRD](docs/product/PRD.md), [use cases](docs/product/USE_CASES.md), [assumptions](docs/product/ASSUMPTIONS.md), [acceptance criteria](docs/product/ACCEPTANCE_CRITERIA.md) | Done |
-| 2 | Architecture and security: architecture rewrite, threat model, decision records | Next |
-| 3 | Agent quality: structured outputs, hybrid retrieval, grounding and citation validation, resilience, red-team and real-model evals | Planned |
-| 4 | FastAPI service, streaming, authentication, web UI | Planned |
-| 5 | PostgreSQL persistence and durable graph state | Planned |
+| 2 | Architecture and security: architecture, [threat model](docs/product/THREAT_MODEL.md), [decision records](docs/product/DECISION_RECORDS.md) | Done |
+| 3 | Agent quality: structured outputs, semantic retrieval, grounding guards, resilience, red-team and real-model evaluation | Done |
+| 4 | FastAPI service, streaming, authentication, Angular chat app, deployment on Render | Done |
+| 5 | PostgreSQL persistence and durable graph state | Built and tested; not yet switched on in the live demo |
 | 6 | Observability: structured logs, tracing, token and latency metrics | Planned |
-| 7 | Containers, CI/CD, secrets management, cloud deployment | Planned |
-| 8 | Human escalation workflow, feedback, admin, rate limits, runbooks | Planned |
+| 7 | Containers, CI/CD, secrets management | Partly done: GitHub Actions CI on every push; containers and secrets management planned |
+| 8 | Human escalation workflow, feedback, admin, runbooks | Planned |
 | 9 | Optimisation: retrieval, accuracy, hallucination rate, latency, cost | Planned |
+| Next | A small LoRA fine-tune of an open-weight model as the router, trained on newly generated labelled messages and evaluated on the held-out sets above | In progress (training data built; not yet trained) |
 
 ## Repository contents
 
 | Path | Content |
 |---|---|
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Current architecture, verified against the implementation |
-| [docs/product/PRD.md](docs/product/PRD.md) | Product requirements (v1.0) |
-| [docs/product/USE_CASES.md](docs/product/USE_CASES.md) | 22 use cases with status and evidence (v1.0) |
-| [docs/product/ASSUMPTIONS.md](docs/product/ASSUMPTIONS.md) | 23 assumptions with risk, validation and owner decisions (v1.0) |
-| [docs/product/ACCEPTANCE_CRITERIA.md](docs/product/ACCEPTANCE_CRITERIA.md) | 42 measurable criteria, hard gates and evaluation sets (v1.0; targets provisional) |
-| [docs/product/KNOWN_ISSUES.md](docs/product/KNOWN_ISSUES.md) | Verified findings register |
-| [results/](results) | Retrieval baseline and a live sample run |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Architecture: the baseline agent and the target design |
+| [docs/product/PRD.md](docs/product/PRD.md) | Product requirements |
+| [docs/product/USE_CASES.md](docs/product/USE_CASES.md) | 22 use cases with status and evidence |
+| [docs/product/ASSUMPTIONS.md](docs/product/ASSUMPTIONS.md) | 23 assumptions with risk, validation and owner decisions |
+| [docs/product/ACCEPTANCE_CRITERIA.md](docs/product/ACCEPTANCE_CRITERIA.md) | 42 measurable criteria, hard gates and evaluation sets |
+| [docs/product/THREAT_MODEL.md](docs/product/THREAT_MODEL.md) | Threats and mitigations |
+| [docs/product/DECISION_RECORDS.md](docs/product/DECISION_RECORDS.md) | Architecture and product decision records |
+| [docs/product/KNOWN_ISSUES.md](docs/product/KNOWN_ISSUES.md) | Baseline findings register (2026-11-08, history) |
+| [results/](results) | Phase 3 results, golden, red-team and smoke-test runs, retrieval baseline, a sample run |
 | [reference/tests](reference/tests) | The test suite and scenario file, for reading |
+| [reference/evals/data](reference/evals/data) | The labelled evaluation sets |
 | [reference/data](reference/data) | The synthetic knowledge base and customer profiles |
 
 ### About the reference tests
 
-The tests import the `agent` package, which is not published, so they are provided **for reading, not for running**. They show how behaviour is specified and how a scripted model is used to test the pipeline offline.
+The tests import the `agent` and `service` packages, which are not published, so they are provided **for reading, not for running**. They show how behaviour is specified and how a scripted model is used to test the pipeline offline.
 
 ## Scope notice
 
-This is a simulated system built to demonstrate engineering practice: requirements, architecture, verification and an honest account of its gaps. The bank, its customers and its policies are fictional. It is not a deployed service and makes no claim of production readiness. No licence is granted; all rights reserved.
+This is a simulated system built to demonstrate engineering practice: requirements, architecture, verification and an honest account of its gaps. The bank, its customers and its policies are fictional. It is not a production service and makes no claim of production readiness. No licence is granted; all rights reserved.
